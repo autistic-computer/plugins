@@ -4,11 +4,16 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createInterface } from "node:readline";
 
 import { classify, TERMINAL_KINDS } from "./board.mjs";
-import { composePrompt } from "./contracts.mjs";
+import { amendmentNote, amendmentPrompt, composePrompt } from "./contracts.mjs";
+import * as git from "./git.mjs";
 import { tidyLinks } from "./links.mjs";
 
 // `push: "tagged"` interrupts the orchestrator only for what it may have to act on
@@ -19,6 +24,26 @@ const KILL_GRACE_MS = 3000;
 
 export const RUNNING_LIMIT_DEFAULT = 6;
 export const RUNNING_LIMIT_MAX = 64;
+
+const WORKTREE_SUFFIX_BYTES = 3;
+
+export function addUsage(sum, usage) {
+  const total = { ...(sum ?? {}) };
+  for (const [key, value] of Object.entries(usage ?? {})) {
+    if (Number.isFinite(value)) {
+      total[key] = (total[key] ?? 0) + value;
+    }
+  }
+  return total;
+}
+
+function tokenWeight(usage) {
+  return Object.values(usage ?? {}).reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
+}
+
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`;
+}
 
 function firstLine(text, max = 160) {
   const line = String(text ?? "").trim().split("\n")[0] ?? "";
@@ -65,6 +90,10 @@ export function summarize(job, now = Date.now()) {
     effort: job.effort,
     speed: job.speed,
     cwd: job.cwd,
+    worktree: job.worktree ? job.worktree.path : null,
+    worktree_state: job.worktree?.state ?? null,
+    files_changed: job.changes ? job.changes.length : null,
+    amendments: job.amendments || null,
     session_id: job.sessionId,
     started_at: new Date(job.startedAt ?? job.createdAt).toISOString(),
     elapsed_s: runSeconds(job, now),
@@ -112,9 +141,10 @@ export class Jobs extends EventEmitter {
   #maxRunning;
   #spawn;
   #env;
+  #worktreeDir;
   #closing = false;
 
-  constructor({ board, providers, maxRunning = RUNNING_LIMIT_DEFAULT, spawnImpl = spawn, env = process.env }) {
+  constructor({ board, providers, maxRunning = RUNNING_LIMIT_DEFAULT, spawnImpl = spawn, env = process.env, worktreeDir = null }) {
     super();
     this.setMaxListeners(0);
     this.#board = board;
@@ -122,6 +152,7 @@ export class Jobs extends EventEmitter {
     this.#maxRunning = maxRunning;
     this.#spawn = spawnImpl;
     this.#env = env;
+    this.#worktreeDir = worktreeDir ?? path.join(os.tmpdir(), "crew", "worktrees");
   }
 
   get(id) {
@@ -168,17 +199,18 @@ export class Jobs extends EventEmitter {
    * @param {string} [spec.model]  @param {string} [spec.effort]  @param {"fast"|"ultrafast"} [spec.speed]
    * @param {boolean} [spec.network]
    * @param {boolean} [spec.webSearch]  @param {string} [spec.resume]  @param {string} [spec.label]
+   * @param {boolean} [spec.worktree]  @param {string[]} [spec.readDirs]  @param {{path: string, text: string}[]} [spec.rules]
    */
   start(spec) {
     const provider = this.#providers[spec.provider];
-    const prompt = composePrompt({
-      prompt: spec.prompt,
-      mode: spec.mode,
-      providerNote: provider.promptNote({ access: spec.access })
-    });
+    const invocation = this.#invocation(spec, spec.prompt);
+    const id = `j${this.#counter + 1}`;
+    const worktree = spec.worktree ? this.#cutWorktree(id, spec.cwd) : null;
+    this.#counter += 1;
+    const cwd = worktree ? worktree.cwd : spec.cwd;
     const now = Date.now();
     const job = {
-      id: `j${++this.#counter}`,
+      id,
       provider: provider.name,
       mode: spec.mode,
       label: spec.label ?? null,
@@ -186,7 +218,7 @@ export class Jobs extends EventEmitter {
       model: spec.model ?? null,
       effort: spec.effort ?? null,
       speed: spec.speed ?? null,
-      cwd: spec.cwd,
+      cwd,
       push: spec.push,
       status: "queued",
       createdAt: now,
@@ -197,6 +229,7 @@ export class Jobs extends EventEmitter {
       error: null,
       exitCode: null,
       usage: null,
+      priorUsage: null,
       messages: 0,
       lastActivity: "queued",
       lastActivityAt: now,
@@ -209,8 +242,15 @@ export class Jobs extends EventEmitter {
       child: null,
       killTimer: null,
       parseState: {},
-      // Built now so a bad spec fails the `spawn` call, not a queued job later.
-      invocation: provider.build({ ...spec, prompt }),
+      request: spec.prompt,
+      spec: { ...spec, cwd },
+      worktree: worktree ? { path: worktree.path, root: worktree.root, base: worktree.base, state: "open" } : null,
+      watch: null,
+      changes: null,
+      changesError: null,
+      amendments: 0,
+      pendingAmend: null,
+      invocation,
       promptHead: firstLine(spec.prompt)
     };
     this.#jobs.set(job.id, job);
@@ -232,14 +272,58 @@ export class Jobs extends EventEmitter {
     return job;
   }
 
-  #launch(job) {
+  #invocation(spec, request) {
+    const provider = this.#providers[spec.provider];
+    const prompt = composePrompt({
+      prompt: request,
+      mode: spec.mode,
+      rules: spec.rules ?? [],
+      providerNote: provider.promptNote({ access: spec.access, readDirs: spec.readDirs ?? [] })
+    });
+    return provider.build({ ...spec, prompt });
+  }
+
+  #cutWorktree(id, cwd) {
+    const real = realpathSync(cwd);
+    const root = git.repoRoot(real);
+    if (!root) {
+      throw new Error(`\`worktree\` needs a git repository, and ${cwd} is not in one.`);
+    }
+    const dir = path.join(this.#worktreeDir, path.basename(root), `${id}-${randomBytes(WORKTREE_SUFFIX_BYTES).toString("hex")}`);
+    const { base } = git.createWorktree({ root, dir });
+    return { path: dir, root, base, cwd: path.join(dir, path.relative(root, real)) };
+  }
+
+  #watch(job) {
+    if (job.access === "read-only") {
+      return null;
+    }
+    if (job.worktree) {
+      return { root: job.worktree.path, base: job.worktree.base };
+    }
+    const root = git.repoRoot(job.cwd);
+    if (!root) {
+      return null;
+    }
+    try {
+      return { root, base: git.snapshot(root) };
+    } catch (error) {
+      job.changesError = error.message;
+      return null;
+    }
+  }
+
+  #launch(job, { relaunch = false } = {}) {
     const provider = this.#providers[job.provider];
     const invocation = job.invocation;
     job.invocation = null;
     job.status = "running";
-    job.startedAt = Date.now();
-    job.lastActivity = "starting";
-    job.lastActivityAt = job.startedAt;
+    if (!relaunch) {
+      job.startedAt = Date.now();
+      job.watch = this.#watch(job);
+    }
+    job.lastActivity = relaunch ? "resuming with the amendment" : "starting";
+    job.lastActivityAt = Date.now();
 
     const hasStdin = invocation.stdin != null;
     let child;
@@ -291,7 +375,9 @@ export class Jobs extends EventEmitter {
       drained.then(() => this.#finish(job, code, signal));
     });
 
-    this.#board.post({ job: job.id, provider: job.provider, kind: "started", text: job.promptHead, push: false });
+    if (!relaunch) {
+      this.#board.post({ job: job.id, provider: job.provider, kind: "started", text: job.promptHead, push: false });
+    }
   }
 
   /** Start queued jobs, oldest first, while there is room under the limit. */
@@ -332,7 +418,7 @@ export class Jobs extends EventEmitter {
         job.lastActivity = event.text;
         break;
       case "usage":
-        job.usage = event.usage;
+        job.usage = this.#providers[job.provider].usageKind === "cumulative" ? event.usage : addUsage(job.priorUsage, event.usage);
         break;
       case "result":
         job.result = event;
@@ -353,6 +439,10 @@ export class Jobs extends EventEmitter {
       return;
     }
     clearTimeout(job.killTimer);
+    if (job.pendingAmend !== null && !job.cancelRequested && !job.spawnError && !this.#closing) {
+      this.#relaunch(job);
+      return;
+    }
     const provider = this.#providers[job.provider];
     const neverRan = job.status === "queued";
     job.endedAt = Date.now();
@@ -361,6 +451,14 @@ export class Jobs extends EventEmitter {
     job.invocation = null;
     job.final = tidyLinks((job.result?.text ?? "").trim(), job.cwd) || job.lastMessage || null;
     const seconds = runSeconds(job);
+    if (job.watch) {
+      try {
+        job.changes = git.changedFiles(job.watch.root, job.watch.base, git.snapshot(job.watch.root));
+      } catch (error) {
+        job.changesError = error.message;
+      }
+    }
+    const changed = job.changes?.length ? plural(job.changes.length, "file") + " changed" : null;
     const logs = job.logTail.trim().split("\n").slice(-6).join("\n");
     const kept = job.final ? ` What it said before that: result(job_id="${job.id}").` : "";
 
@@ -398,14 +496,102 @@ export class Jobs extends EventEmitter {
       // clipped in this push, and whole from `wait` or `result`. Now it is
       // read once, from `result`; this entry carries only its opening line.
       text = [
-        `finished in ${seconds}s · ${job.messages} message${job.messages === 1 ? "" : "s"} · ${job.final.length}-char answer: result(job_id="${job.id}")`,
+        [`finished in ${seconds}s`, plural(job.messages, "message"), changed, `${job.final.length}-char answer: result(job_id="${job.id}")`].filter(Boolean).join(" · "),
         `> ${firstLine(job.final)}`
       ].join("\n");
+    }
+    if (changed && job.status !== "done") {
+      text = `${text}\n${changed}: result(job_id="${job.id}")`;
     }
 
     this.#board.post({ job: job.id, provider: job.provider, kind: job.status, text, push: job.push !== "off" });
     this.emit("settled", job);
     this.#drain();
+  }
+
+  #relaunch(job) {
+    const provider = this.#providers[job.provider];
+    const text = job.pendingAmend;
+    job.pendingAmend = null;
+    job.amendments += 1;
+    if (provider.usageKind !== "cumulative") {
+      job.priorUsage = job.usage;
+    }
+    job.result = null;
+    job.lastMessage = null;
+    job.errors = [];
+    job.parseState = {};
+    job.child = null;
+    job.exitCode = null;
+    if (job.sessionId) {
+      job.invocation = provider.build({ ...job.spec, prompt: amendmentPrompt(text), resume: job.sessionId });
+    } else {
+      job.request = `${job.request}\n\n${amendmentNote(text)}`;
+      job.invocation = this.#invocation(job.spec, job.request);
+    }
+    this.#launch(job, { relaunch: true });
+  }
+
+  amend(id, text) {
+    const job = this.#jobs.get(id);
+    assert.ok(job && !isTerminal(job), `amend needs a queued or running job, got ${id}`);
+    this.#board.post({ job: job.id, provider: job.provider, kind: "amended", text: firstLine(text), push: false });
+    if (job.status === "queued") {
+      job.request = `${job.request}\n\n${amendmentNote(text)}`;
+      job.invocation = this.#invocation(job.spec, job.request);
+      job.amendments += 1;
+      return "rewritten";
+    }
+    const restarting = job.pendingAmend !== null;
+    job.pendingAmend = restarting ? `${job.pendingAmend}\n\n${text}` : text;
+    if (!restarting) {
+      this.#kill(job, "SIGTERM");
+      job.killTimer = setTimeout(() => this.#kill(job, "SIGKILL"), KILL_GRACE_MS);
+      job.killTimer.unref?.();
+    }
+    return job.sessionId ? "resuming" : "restarting";
+  }
+
+  closeWorktree(id, { apply }) {
+    const job = this.#jobs.get(id);
+    assert.ok(job?.worktree && isTerminal(job) && job.worktree.state === "open", `closeWorktree needs a settled job with an open worktree, got ${id}`);
+    const { root, path: dir, base } = job.worktree;
+    let applied = [];
+    if (apply) {
+      const end = git.snapshot(dir);
+      applied = git.changedFiles(dir, base, end);
+      git.applyBetween({ from: base, to: end, source: dir, target: root });
+    }
+    git.removeWorktree(root, dir);
+    job.worktree.state = apply ? "applied" : "discarded";
+    return { applied, into: root };
+  }
+
+  usageTotals() {
+    const totals = {};
+    const latestBySession = new Map();
+    for (const job of this.list()) {
+      const entry = (totals[job.provider] ??= { jobs: 0, tokens: {} });
+      if (job.status !== "queued") {
+        entry.jobs += 1;
+      }
+      if (!job.usage) {
+        continue;
+      }
+      if (this.#providers[job.provider].usageKind === "cumulative" && job.sessionId) {
+        const key = `${job.provider}:${job.sessionId}`;
+        const seen = latestBySession.get(key);
+        if (!seen || tokenWeight(job.usage) >= tokenWeight(seen.usage)) {
+          latestBySession.set(key, job);
+        }
+      } else {
+        entry.tokens = addUsage(entry.tokens, job.usage);
+      }
+    }
+    for (const job of latestBySession.values()) {
+      totals[job.provider].tokens = addUsage(totals[job.provider].tokens, job.usage);
+    }
+    return totals;
   }
 
   #kill(job, signal) {
@@ -445,11 +631,13 @@ export class Jobs extends EventEmitter {
     return job;
   }
 
-  /** Resolve once every listed job has settled, or on timeout or abort. */
-  wait(ids, { signal = null, timeoutMs = 0 } = {}) {
+  /** Resolve once every listed job has settled (or, with `any`, one that was running), or on timeout or abort. */
+  wait(ids, { signal = null, timeoutMs = 0, any = false } = {}) {
     const pending = () => ids.filter((id) => !isTerminal(this.#jobs.get(id)));
+    const watched = pending();
+    const done = () => (any ? watched.length === 0 || watched.some((id) => isTerminal(this.#jobs.get(id))) : pending().length === 0);
     return new Promise((resolve) => {
-      if (!pending().length || signal?.aborted) {
+      if (done() || signal?.aborted) {
         resolve({ pending: pending() });
         return;
       }
@@ -461,7 +649,7 @@ export class Jobs extends EventEmitter {
         resolve({ pending: pending() });
       };
       const onSettled = () => {
-        if (!pending().length) {
+        if (done()) {
           finish();
         }
       };

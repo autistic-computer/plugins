@@ -88,9 +88,27 @@ export const ACCESS_LEVELS = ["read-only", "workspace-write", "full"];
 
 export const SPEEDS = ["fast", "ultrafast"];
 
-/** Assemble what the worker actually receives: request, mode contract, provider note, board contract. */
-export function composePrompt({ prompt, mode, providerNote = null }) {
+export function amendmentNote(text) {
+  return ["[amendment]", "The orchestrator changed the task after writing it. Where this conflicts with the request above, this wins:", "", String(text).trim()].join("\n");
+}
+
+export function amendmentPrompt(text) {
+  return [
+    "[amendment]",
+    "The orchestrator stopped your last turn to change the task:",
+    "",
+    String(text).trim(),
+    "",
+    "Carry on with the task as changed. Work you already did stands unless the change says otherwise, and the reporting rules from the first message still apply."
+  ].join("\n");
+}
+
+/** Assemble what the worker actually receives: request, house rules, mode contract, provider note, board contract. */
+export function composePrompt({ prompt, mode, rules = [], providerNote = null }) {
   const parts = [String(prompt ?? "").trim()];
+  for (const rule of rules) {
+    parts.push(`[house rules: ${rule.path}]\n${rule.text}`);
+  }
   if (MODES[mode]?.contract) {
     parts.push(MODES[mode].contract);
   }

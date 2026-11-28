@@ -39,6 +39,8 @@ export const agy = {
   shell: false,
   versionArgs: ["--version"],
   speeds: [],
+  usageKind: "per_run",
+  readDirsNote: "agy read-only reads only inside its working directory and the read_dirs it is given (passed as --add-dir).",
   access: {
     "read-only":
       "Plan mode: reads files by path and edits nothing. It has no grep, glob, or directory listing, and shell commands are denied; a denied command or a read outside `cwd` ends the run with status `denied`. Name every file it must read in the prompt. For a task that has to search the repo, use codex.",
@@ -50,13 +52,14 @@ export const agy = {
     return env.CREW_AGY_BIN || "agy";
   },
 
-  promptNote({ access }) {
+  promptNote({ access, readDirs = [] }) {
+    const readable = readDirs.length ? `the working directory and these directories: ${readDirs.join(", ")}` : "the working directory";
     return access === "read-only"
       ? [
           "[environment]",
           "- This run can read files by path and nothing else: there is no grep, glob, or directory listing, and it cannot edit.",
           "- Do not call run_command. A denied command ends the run and discards your answer.",
-          "- Read only files inside the working directory. Start from the files the request names and follow the paths they give you; do not guess at paths or read a file end to end when the request points at a range.",
+          `- Read only files inside ${readable}. Start from the files the request names and follow the paths they give you; do not guess at paths or read a file end to end when the request points at a range.`,
           "- If you could not check something because you could not search for it, say so once, in one line.",
           "- Answer directly. Do not write a plan file or wait for approval."
         ].join("\n")
@@ -66,15 +69,18 @@ export const agy = {
   /** What to do about a denial, given which tools were refused. */
   deniedHint(denied, { access }) {
     if (denied.some((name) => /read/i.test(name))) {
-      return "agy asks before reading outside the working directory or a protected file (.env, .git, its own config), and nobody can answer. Keep every file the prompt names inside `cwd`, then spawn again.";
+      return "agy asks before reading outside the working directory or a protected file (.env, .git, its own config), and nobody can answer. Keep every file the prompt names inside `cwd`, or pass its directory in `read_dirs`, then spawn again.";
     }
     return access === "read-only"
       ? 'agy cannot run shell commands in read-only (plan mode). Spawn again; if the task needs the shell, use codex or access="workspace-write".'
       : "Spawn again, or narrow the task.";
   },
 
-  build({ prompt, access, model, effort, resume }) {
+  build({ prompt, access, model, effort, resume, readDirs = [] }) {
     const args = ["--output-format", "stream-json", ...ACCESS_ARGS[access]];
+    for (const dir of readDirs) {
+      args.push("--add-dir", dir);
+    }
     if (model) {
       args.push("--model", model);
     }

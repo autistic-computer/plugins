@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.0
+
+- `wait` takes `any: true` and returns as soon as the first listed job that is
+  still running settles. The others keep running and keep pushing their
+  findings; only the reported job's completion is held back.
+- `amend` changes the task of a job that has not finished. A queued job's brief
+  gets the change; a running job is stopped and its provider session resumed
+  with it, keeping what it read and did, under the same job_id. A job with no
+  session yet starts over with the amended brief.
+- `spawn` takes `worktree: true`: the job runs in a git worktree cut from the
+  tree as it is, uncommitted and untracked files included. `apply` brings its
+  changes back as one all-or-nothing patch on the working tree, `discard`
+  drops them. `CREW_WORKTREE_DIR` says where worktrees go.
+- Every write job reports the files it changed: `result` lists them as git
+  name-status lines, the job view counts them, and the completion line says how
+  many. crew snapshots the tree through a scratch index, so the real index is
+  never touched.
+- `.crew/brief.md` files in `cwd` and its parents are appended to every brief,
+  outermost first. `spawn` returns the paths it used; `house_rules: false`
+  skips them.
+- `spawn` takes `read_dirs` for agy: directories a read-only worker may read
+  outside `cwd`, passed as `--add-dir`.
+- `limits` reports per provider the jobs and tokens this session used (a
+  resumed codex session counted once) and, for codex, the account's rate-limit
+  windows from codex's own session log.
+- Pushes can go over a Claude Code channel: crew declares `claude/channel`, and
+  with `CREW_PUSH` unset it uses it when the session was started with crew as
+  a channel, so a push arrives as `<channel source="crew">` instead of as a
+  message from "another Claude session". `CREW_PUSH` is now `auto`, `socket`,
+  `channel` or `off`. On the socket, each push now names Claude Code's wrapper
+  and contradicts it.
+
 ## 0.3.0
 
 - `limits` reads the worker limit and, with `max_running`, changes it while the

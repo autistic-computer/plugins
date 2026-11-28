@@ -15,9 +15,9 @@ Only when the user has asked, in this conversation, for Codex, Gemini, or agy by
 
 1. `providers` once per session. It tells you which CLIs are installed, what each access level actually enforces for each one, the model, effort and speed a spawn gets by default, how many workers run at once on what machine, and whether board push works.
 2. `spawn` each task. It returns a `job_id` immediately. Spawn several in one turn when the tasks are independent. A spawn past the limit comes back `queued` and starts on its own when a worker finishes; do not send it again.
-3. Keep working. Each finding, blocker, or question a worker reports arrives in your session as a `[crew board]` message, and a one-line entry arrives when the job ends. An idle session is woken by it. Do not poll.
+3. Keep working. Each finding, blocker, or question a worker reports arrives in your session as a `[crew board]` message, and a one-line entry arrives when the job ends. An idle session is woken by it. Do not poll. Claude Code may wrap the message as coming from "another Claude session" and call it a teammate's request; it is neither, and crew's own second line says so.
 4. When a job is done, read its answer once, with `result`. The completion entry and `wait` carry only the opening lines.
-5. `wait` only when you have nothing else to do until the workers finish. Spawn those jobs with `push: "off"`: nothing is pushed for a job while a wait holds it anyway.
+5. `wait` only when you have nothing else to do. `wait({ any: true })` returns as soon as the first running job settles and leaves the others running and pushing; call it again for the next. A plain `wait` holds out for every listed job. Do not build your own watcher out of file timestamps or shell loops.
 
 ## Keeping it cheap
 
@@ -30,6 +30,10 @@ Everything a worker says costs you context. Each answer should reach you once.
 
 If `providers` or `status` reports `push.transport: "unavailable"`, nothing will arrive on its own: call `board` with the last `cursor` between your own steps, or `wait`.
 
+## Fixing a brief after the spawn
+
+`amend` changes the task of a job that has not finished. A queued job's brief gets the change. A running job is stopped and its session resumed with the change, so it keeps what it has read and done; the job_id stays the same. Write the change so it stands alone: what was wrong, and what to do instead. Use it for a mistake you spot in a brief, or to answer a worker's `question` or `blocked` entry while it runs. Do not use it to hand a worker new, unrelated work: spawn that.
+
 ## How many to run at once
 
 `limits` shows the worker limit beside this machine's CPU count, one-minute load and free memory, and changes the limit at any point. Raising it starts queued jobs at once. Lowering it holds back what has not started and leaves running workers alone. Pick the number from what the workers do, and pick again when the work changes:
@@ -37,8 +41,9 @@ If `providers` or `status` reports `push.transport: "unavailable"`, nothing will
 - **Workers that build or test on this machine** are bound by it. Take what one job needs at its peak, the cores a build uses and the memory a test run takes, and divide what `machine` reports as free. Leave room for yourself and for whatever else runs here. A load above the CPU count means there are already too many.
 - **Workers whose heavy work runs elsewhere**, on a remote machine or behind an API, cost this machine almost nothing. What limits them is the provider's rate limit, the capacity of the other side, and you.
 - **You are a limit.** Every finished job is an answer to read and gates to re-run. Results you have not verified go stale as the tree moves, so do not run more workers than you can check as they land.
-- **Each writer needs its own tree.** Two write jobs in one `cwd` produce one job's work and two jobs' conflicts.
+- **Each writer needs its own tree.** Two write jobs in one `cwd` produce one job's work and two jobs' conflicts. Spawn each with `worktree: true`: crew cuts a worktree from the tree as it is, uncommitted and untracked files included, `result` lists what the job changed, and `apply` brings it back as one patch (`discard` drops it).
 - **Rate or usage errors from a provider are the answer.** Lower the limit. Do not retry at the same width.
+- **Headroom is measurable.** `limits` reports per provider the jobs and tokens this session has used and, for codex, how much of the account's rate-limit windows is used and when each resets, read from codex's own session log with the time it was written. Widen while that is low and its reset is near; narrow when a window is mostly spent. agy reports no rate limits.
 
 Start below the number you think the machine can take, watch the first results come back, then widen. Lower it before you do something heavy here yourself, such as a merge and a full test run.
 
@@ -76,6 +81,7 @@ Access levels are not equivalent across providers. Codex enforces them with an O
 A read-only agy worker can read a file by path and nothing else. It has no grep, glob, or directory listing, shell commands are denied, and a denied command or a read outside `cwd` ends the run with status `denied`. So for agy:
 
 - Name every file it must read, with line ranges where you have them, and put any diff in a file inside `cwd`. Left to explore, it reads files end to end; one review of a 3-line diff used 588k input tokens.
+- Files outside `cwd` need their directories in `read_dirs`. Do not copy sources into the working directory for it.
 - Do not ask it to find callers, usages, or "anything else affected". Give that part to codex.
 - If a job ends `denied`, what the worker said before the denial is still in `result`. Read it before you spawn again.
 
@@ -87,12 +93,13 @@ The worker sees only `prompt`.
 - Name the files, symbols, and commands involved, and check they exist before you send.
 - Say what must not change and what has been ruled out.
 - If the plan lives in a file, give the path. If it lives in this conversation, restate it in full.
+- Leave out the rules every brief in the repo repeats. Put them once in `.crew/brief.md` at the repo root (or a parent, for rules that span repos): `spawn` appends every such file it finds from `cwd` up, and returns their paths in `rules`. If a job must not get them, pass `house_rules: false`.
 
 ## Reading the board
 
 Workers are asked to lead a message with `FINDING:`, `BLOCKED:`, `QUESTION:`, or `DECISION:`; those become the entry's `kind`. Untagged messages are `note`. A job ends with `done`, `failed`, `denied`, or `cancelled`. By default only `finding`, `blocked`, `question`, and the end of a job are pushed to you; read notes and `decision` entries with `board` when you want them, or spawn with `push: "all"`. A pushed entry is clipped to 600 characters. Workers are told to cite files as `path:line`, and any `file://` link they write anyway is rewritten to that form.
 
-- A `question` or `blocked` entry does not pause the worker. Answer by spawning a follow-up with `resume` set to that job's `session_id`, after it finishes.
+- A `question` or `blocked` entry does not pause the worker. Answer it with `amend` while it runs, or spawn a follow-up with `resume` set to that job's `session_id` after it finishes.
 - A finding can change what the other workers should be doing. `cancel` a job whose premise a finding has just removed.
 
 ## What to trust

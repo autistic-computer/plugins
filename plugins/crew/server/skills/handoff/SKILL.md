@@ -27,11 +27,12 @@ The mode appends a verification contract: name the exact command and exit code f
 
 ## One writer per tree
 
-Do not run two write-capable jobs in the same working directory. Parallelize by giving each its own `cwd` (a git worktree), or run them one after another.
+Do not run two write-capable jobs in the same working directory. Spawn each with `worktree: true`, or run them one after another. A worktree job starts from the tree as it is at the spawn, uncommitted and untracked files included, but not ignored files: a build in it starts cold.
 
 ## When it finishes
 
 - Report the worker's final message as written. Do not re-implement or quietly finish its work.
-- Run `git status --short` and tell the user which files changed.
+- `result` lists the files the job changed. Tell the user which. Without a worktree, that list is everything that changed in the repository while the job ran, other agents' edits included.
+- For a worktree job, re-run the gates in the worktree (its path is the job's `cwd`), then `apply` to bring the changes into the original tree, or `discard` to drop them. `apply` is all or nothing; on a conflict it saves the patch and applies none of it.
 - If the job is `failed` or `denied`, report that and stop. Do not substitute your own implementation without saying so.
 - **The worker's gate table is a set of claims, not facts.** Before you tell the user the work is green, re-run the gates yourself. Run env-gated tests with the gate on. Grep the diff for tests that early-return on a missing env var or feature flag: a suite that self-skips proves nothing. Grep the diff for anything the rest of the repo no longer references: a stale spec gets dead objects faithfully resurrected. A compile can succeed against a target the build does not ship.

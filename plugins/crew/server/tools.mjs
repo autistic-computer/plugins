@@ -5,8 +5,10 @@
 import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { TERMINAL_KINDS } from "./board.mjs";
 import { ACCESS_LEVELS, DEFAULT_CONTINUE_PROMPT, MODES, SPEEDS } from "./contracts.mjs";
 import { finalHead, isTerminal, outcome, RUNNING_LIMIT_MAX, summarize } from "./jobs.mjs";
+import { findRules } from "./rules.mjs";
 import { MACHINE_SCHEMA, readMachine } from "./machine.mjs";
 import { probe } from "./providers/index.mjs";
 import { ERR, RpcError } from "./rpc.mjs";
@@ -35,6 +37,10 @@ const JOB_SCHEMA = {
     effort: nullable("string"),
     speed: nullable("string"),
     cwd: { type: "string" },
+    worktree: { ...nullable("string"), description: "The git worktree the job runs in, when spawned with worktree=true." },
+    worktree_state: { ...nullable("string"), description: "open, applied, or discarded." },
+    files_changed: { ...nullable("number"), description: "Files a write job changed, counted when it settled. `result` lists them." },
+    amendments: nullable("number"),
     session_id: { ...nullable("string"), description: "The provider's own session id. Pass it as `resume` to continue this worker." },
     started_at: { type: "string" },
     elapsed_s: { type: "number" },
@@ -97,6 +103,20 @@ const LIMITS_SCHEMA = {
   required: ["max_running", "running", "queued"]
 };
 
+const USAGE_SCHEMA = {
+  type: "object",
+  description:
+    "Per provider: jobs this session has started, the tokens they reported summed over the session (a resumed codex session counts once), and the provider's own rate-limit windows where it reports them. codex's come from its session log on this machine, so they cover every codex use on this account, not only crew's; `as_of` says how fresh they are. null where the provider reports none.",
+  additionalProperties: {
+    type: "object",
+    properties: {
+      jobs: { type: "number" },
+      tokens: { type: "object" },
+      rate_limits: nullable("object")
+    }
+  }
+};
+
 const ENTRY_SCHEMA = {
   type: "object",
   properties: {
@@ -104,7 +124,7 @@ const ENTRY_SCHEMA = {
     ts: { type: "string" },
     job: { type: "string" },
     provider: { type: "string" },
-    kind: { type: "string", description: "finding | blocked | question | decision | note | queued | started | done | failed | denied | cancelled" },
+    kind: { type: "string", description: "finding | blocked | question | decision | note | queued | started | amended | done | failed | denied | cancelled" },
     text: { type: "string" }
   },
   required: ["seq", "job", "kind", "text"]
@@ -151,6 +171,23 @@ function optionalString(args, key) {
   return value.trim() || undefined;
 }
 
+function directoryList(args, key) {
+  const value = args[key];
+  if (value === undefined || value === null) {
+    return [];
+  }
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim())) {
+    throw new ToolError(`\`${key}\` must be an array of directory paths.`);
+  }
+  return value.map((item) => {
+    const resolved = path.resolve(item.trim());
+    if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
+      throw new ToolError(`\`${key}\` names something that is not a directory: ${resolved}`);
+    }
+    return resolved;
+  });
+}
+
 function optionalOneOf(args, key, allowed) {
   const value = args[key];
   if (value === undefined || value === null) {
@@ -184,25 +221,52 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
     return { max_running: jobs.maxRunning, ...jobs.counts() };
   }
 
+  function usageView() {
+    const totals = jobs.usageTotals();
+    return Object.fromEntries(
+      providerNames.map((name) => [
+        name,
+        { jobs: totals[name]?.jobs ?? 0, tokens: totals[name]?.tokens ?? {}, rate_limits: providers[name].rateLimits?.(env) ?? null }
+      ])
+    );
+  }
+
   // Jobs a blocking `wait` is holding. Nothing they report is pushed while it
   // holds them: a push cannot be read until the wait returns, and by then the
   // wait's own result has said the same thing.
   const held = new Map();
-  function hold(ids) {
+  const heldEnds = new Map();
+  function hold(ids, { any }) {
+    const counts = any ? heldEnds : held;
     for (const id of ids) {
-      held.set(id, (held.get(id) ?? 0) + 1);
+      counts.set(id, (counts.get(id) ?? 0) + 1);
     }
-    notifier.forget(ids);
+    notifier.forget(ids, any ? TERMINAL_KINDS : null);
   }
-  function release(ids) {
+  function release(ids, { any }) {
+    const counts = any ? heldEnds : held;
     for (const id of ids) {
-      const count = (held.get(id) ?? 1) - 1;
+      const count = (counts.get(id) ?? 1) - 1;
       if (count > 0) {
-        held.set(id, count);
+        counts.set(id, count);
       } else {
-        held.delete(id);
+        counts.delete(id);
       }
     }
+  }
+
+  function requireSettledWorktree(id) {
+    const job = requireJob(id);
+    if (!job.worktree) {
+      throw new ToolError(`${job.id} was not spawned with worktree=true; its changes are already in ${job.cwd}.`);
+    }
+    if (!isTerminal(job)) {
+      throw new ToolError(`${job.id} is still ${job.status}. Wait for it to settle, or cancel it first.`);
+    }
+    if (job.worktree.state !== "open") {
+      throw new ToolError(`${job.id}'s worktree was already ${job.worktree.state}.`);
+    }
+    return job;
   }
 
   function requireJob(id) {
@@ -237,6 +301,7 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
                 install: { type: "string" },
                 access: { type: "object" },
                 speeds: { type: "array", items: { type: "string" }, description: "Values `speed` accepts for this provider. Empty when it has none." },
+                read_dirs: { type: "string", description: "What `read_dirs` does for this provider." },
                 defaults: {
                   type: "object",
                   description: "What a spawn gets when it does not say: set by CREW_<PROVIDER>_MODEL, _EFFORT, and _SPEED. A key left out falls to the provider's own configuration."
@@ -265,6 +330,7 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
               install: provider.install,
               access: provider.access,
               speeds: provider.speeds,
+              read_dirs: provider.readDirsNote,
               defaults: JSON.parse(JSON.stringify(defaults[name]))
             };
           })
@@ -280,7 +346,7 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
       name: "limits",
       title: "Read or change the worker limit",
       description:
-        "Show how many workers run at once, how many are running and queued, and this machine's CPU count, load, and free memory. Pass `max_running` to change the limit now: raising it starts queued jobs at once, lowering it holds queued jobs back and leaves running ones alone. Size it to what the workers do on this machine: local builds and tests are bound by CPU and memory, work that runs on another machine is bound by the provider's rate limits and by how many results you can verify.",
+        "Show how many workers run at once, how many are running and queued, this machine's CPU count, load, and free memory, and per provider the jobs and tokens this session has used and how close the account is to its rate limits where the provider reports that (codex does; agy does not). Pass `max_running` to change the limit now: raising it starts queued jobs at once, lowering it holds queued jobs back and leaves running ones alone. Size it to what the workers do on this machine: local builds and tests are bound by CPU and memory, work that runs on another machine is bound by the provider's rate limits and by how many results you can verify.",
       inputSchema: {
         type: "object",
         properties: {
@@ -292,9 +358,10 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
         properties: {
           limits: LIMITS_SCHEMA,
           machine: MACHINE_SCHEMA,
+          usage: USAGE_SCHEMA,
           started: { type: "array", items: { type: "string" }, description: "Queued jobs this call started." }
         },
-        required: ["limits", "machine", "started"]
+        required: ["limits", "machine", "usage", "started"]
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       handler(args) {
@@ -306,7 +373,7 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
           jobs.setMaxRunning(runningLimit(args.max_running));
         }
         const started = queuedBefore.filter((id) => jobs.get(id).status === "running");
-        return ok({ limits: limitsView(), machine: machine(), started });
+        return ok({ limits: limitsView(), machine: machine(), usage: usageView(), started });
       }
     },
 
@@ -341,6 +408,20 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
           web_search: { type: "boolean", description: "codex only: live web search. Default true." },
           resume: { type: "string", description: "A session_id from an earlier job of the same provider, to continue that worker with its context." },
           cwd: { type: "string", description: "Working directory. Defaults to the project directory." },
+          worktree: {
+            type: "boolean",
+            description:
+              "Run the job in a new git worktree cut from `cwd`'s repository as it is now, uncommitted and untracked files included (ignored files, such as build output, are not copied). `result` lists the files it changed; `apply` brings them into the tree it was cut from, `discard` drops them. Use it for each write job that runs beside another writer or beside your own edits."
+          },
+          read_dirs: {
+            type: "array",
+            items: { type: "string" },
+            description: "agy only: directories outside `cwd` a read-only worker may read (passed as --add-dir). codex reads outside `cwd` already."
+          },
+          house_rules: {
+            type: "boolean",
+            description: "Append every .crew/brief.md found in `cwd` and its parents, outermost first, to the brief. Default true. `spawn` returns the files it used."
+          },
           label: { type: "string", description: "Short name shown in status output." },
           push: {
             type: "string",
@@ -354,6 +435,7 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
         type: "object",
         properties: {
           job: JOB_SCHEMA,
+          rules: { type: "array", items: { type: "string" }, description: "The .crew/brief.md files appended to the brief. Absent when none were." },
           push: { ...PUSH_SCHEMA, description: "Present only when pushes are not working. `providers` and `status` always report it." },
           board_cursor: { type: "number" }
         },
@@ -378,6 +460,8 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
         if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
           throw new ToolError(`\`cwd\` is not a directory: ${cwd}`);
         }
+        const readDirs = directoryList(args, "read_dirs");
+        const rules = args.house_rules === false ? [] : findRules(cwd).map((rule) => ({ path: path.relative(cwd, rule.path) || rule.path, text: rule.text }));
         let job;
         try {
           job = jobs.start({
@@ -393,7 +477,10 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
             speed,
             label: optionalString(args, "label"),
             network: args.network === true,
-            webSearch: args.web_search !== false
+            webSearch: args.web_search !== false,
+            worktree: args.worktree === true,
+            readDirs,
+            rules
           });
         } catch (error) {
           throw new ToolError(error.message);
@@ -401,7 +488,12 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
         // Say so when nothing will arrive on its own; otherwise stay quiet.
         const { transport, reason, failed, last_error } = notifier.state;
         const trouble = transport !== "socket" ? { transport, reason } : failed ? { transport, failed, last_error } : null;
-        return ok({ job: summarize(job), ...(trouble ? { push: trouble } : {}), board_cursor: board.cursor });
+        return ok({
+          job: summarize(job),
+          ...(rules.length ? { rules: rules.map((rule) => rule.path) } : {}),
+          ...(trouble ? { push: trouble } : {}),
+          board_cursor: board.cursor
+        });
       }
     },
 
@@ -409,12 +501,17 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
       name: "wait",
       title: "Wait for workers",
       description:
-        "Block until the listed jobs finish, then return each one's status and the opening lines of its final answer (`final_head`). Read a whole answer with `result`, one job at a time; `full: true` returns every answer whole in this call instead. With no job_ids, waits for every queued and running job. Use it when you have nothing else to do until the workers are done; otherwise keep working and let the board messages come to you. Nothing is pushed for a job while a wait holds it. Stopping this call from the client also stops the workers it is waiting on.",
+        "Block until the listed jobs finish, or with `any: true` until the first of them that is still running finishes, then return each one's status and the opening lines of its final answer (`final_head`). Read a whole answer with `result`, one job at a time; `full: true` returns every answer whole in this call instead. With no job_ids, waits for every queued and running job. Use it when you have nothing else to do until the workers are done; otherwise keep working and let the board messages come to you. Nothing is pushed for a job while a wait holds it. Stopping this call from the client also stops the workers it is waiting on.",
       inputSchema: {
         type: "object",
         properties: {
           job_ids: { type: "array", items: { type: "string" }, description: "Jobs to wait for. Default: every queued and running job." },
           full: { type: "boolean", description: "Return each complete final answer instead of its opening lines. Default false." },
+          any: {
+            type: "boolean",
+            description:
+              "Return as soon as one of the listed jobs that is running or queued settles, instead of waiting for all. The rest keep running and keep pushing their findings; call wait again for the next. Default false."
+          },
           timeout_s: {
             type: "number",
             description: `Give up waiting after this many seconds and return what is still pending (default ${DEFAULT_WAIT_S}). Ignored when the client runs the call as a task.`
@@ -439,11 +536,12 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
         if (!ids.length) {
           return ok({ jobs: [], pending: [] });
         }
-        const view = { full: args.full === true };
+        const any = args.any === true;
+        const view = { full: args.full === true, any };
         // A client that speaks the Tasks extension gets a task: the call returns
         // immediately, the client polls, and its task UI shows the latest finding.
         if (ctx.supportsTasks && ids.some((id) => !isTerminal(jobs.get(id)))) {
-          notifier.forget(ids);
+          notifier.forget(ids, any ? TERMINAL_KINDS : null);
           return tasks.create(ids, view);
         }
         const seconds = Number.isFinite(args.timeout_s) && args.timeout_s > 0 ? args.timeout_s : DEFAULT_WAIT_S;
@@ -451,12 +549,12 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
           const latest = board.latest(ids);
           ctx.progress(latest ? `${latest.job} ${latest.kind}: ${latest.text.split("\n")[0].slice(0, 160)}` : "workers running");
         }, PROGRESS_EVERY_MS);
-        hold(ids);
+        hold(ids, { any });
         try {
-          await jobs.wait(ids, { signal: ctx.signal, timeoutMs: seconds * 1000 });
+          await jobs.wait(ids, { signal: ctx.signal, timeoutMs: seconds * 1000, any });
         } finally {
           clearInterval(ticker);
-          release(ids);
+          release(ids, { any });
         }
         return ok(renderWait(jobs, ids, view));
       }
@@ -534,11 +632,21 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
       name: "result",
       title: "Get a job's final answer",
       description:
-        "Return one job's complete final answer with its session_id for resuming. This is where an answer is read: a completion push and `wait` carry only its opening lines. For a failed or denied job, returns the error, the tail of the worker's log, and whatever it said before it stopped.",
+        "Return one job's complete final answer with its session_id for resuming, and for a write job the files it changed. This is where an answer is read: a completion push and `wait` carry only its opening lines. For a failed or denied job, returns the error, the tail of the worker's log, and whatever it said before it stopped.",
       inputSchema: { type: "object", properties: { job_id: { type: "string" } }, required: ["job_id"] },
       outputSchema: {
         type: "object",
-        properties: { job: JOB_WITH_FINAL_SCHEMA, log_tail: nullable("string") },
+        properties: {
+          job: JOB_WITH_FINAL_SCHEMA,
+          changes: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Files the job changed, as git name-status lines (\"M src/a.c\"). In a worktree, against the tree it was cut from; otherwise, what changed in `cwd`'s repository while it ran, whoever changed it."
+          },
+          changes_error: nullable("string"),
+          log_tail: nullable("string")
+        },
         required: ["job"]
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -546,7 +654,97 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
       handler(args) {
         const job = requireJob(args.job_id);
         const showLog = job.status === "failed" || job.status === "denied";
-        return ok({ job: { ...summarize(job), final: job.final }, ...(showLog ? { log_tail: job.logTail.trim() || null } : {}) });
+        return ok({
+          job: { ...summarize(job), final: job.final },
+          ...(job.changes ? { changes: job.changes } : {}),
+          ...(job.changesError ? { changes_error: job.changesError } : {}),
+          ...(showLog ? { log_tail: job.logTail.trim() || null } : {})
+        });
+      }
+    },
+
+    {
+      name: "amend",
+      title: "Change a worker's task",
+      description:
+        "Change the task of a job that has not finished, without losing what it has done. A queued job gets the change added to its brief before it starts. A running job is stopped and its session resumed with the change, so it keeps what it has read and done; a job too new to have a session starts over with the amended brief. Same job_id throughout. Use it to fix a mistake in a brief you spotted after spawning, not to start new work.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          job_id: { type: "string" },
+          prompt: { type: "string", description: "The change, standing alone: what was wrong or missing, and what to do instead." }
+        },
+        required: ["job_id", "prompt"]
+      },
+      outputSchema: {
+        type: "object",
+        properties: {
+          job: JOB_SCHEMA,
+          delivery: {
+            type: "string",
+            enum: ["rewritten", "resuming", "restarting"],
+            description: "rewritten: the queued brief now carries it. resuming: the worker continues its session with it. restarting: the worker starts over with the amended brief."
+          }
+        },
+        required: ["job", "delivery"]
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      handler(args) {
+        const job = requireJob(args.job_id);
+        const text = optionalString(args, "prompt");
+        if (!text) {
+          throw new ToolError("`prompt` is required: the change to the task.");
+        }
+        if (isTerminal(job)) {
+          throw new ToolError(`${job.id} has already ${job.status === "done" ? "finished" : job.status}. Continue it with spawn(resume="${job.sessionId ?? ""}") instead.`);
+        }
+        const delivery = jobs.amend(job.id, text);
+        return ok({ job: summarize(job), delivery });
+      }
+    },
+
+    {
+      name: "apply",
+      title: "Bring a worktree job's changes back",
+      description:
+        "Apply what a settled worktree job changed, plus anything you changed in its worktree since, to the tree it was cut from, then remove the worktree. It goes in as one patch: all of it or, on a conflict, none of it, with the patch saved for you. Only the working tree is touched: nothing is staged or committed. Re-run your gates afterwards.",
+      inputSchema: { type: "object", properties: { job_id: { type: "string" } }, required: ["job_id"] },
+      outputSchema: {
+        type: "object",
+        properties: {
+          job: JOB_SCHEMA,
+          applied: { type: "array", items: { type: "string" }, description: "Files applied, as git name-status lines." },
+          into: { type: "string" }
+        },
+        required: ["job", "applied", "into"]
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      handler(args) {
+        const job = requireSettledWorktree(args.job_id);
+        try {
+          const { applied, into } = jobs.closeWorktree(job.id, { apply: true });
+          return ok({ job: summarize(job), applied, into });
+        } catch (error) {
+          throw new ToolError(error.message);
+        }
+      }
+    },
+
+    {
+      name: "discard",
+      title: "Drop a worktree job's changes",
+      description: "Remove a settled worktree job's worktree and everything in it, without applying anything.",
+      inputSchema: { type: "object", properties: { job_id: { type: "string" } }, required: ["job_id"] },
+      outputSchema: { type: "object", properties: { job: JOB_SCHEMA }, required: ["job"] },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      handler(args) {
+        const job = requireSettledWorktree(args.job_id);
+        try {
+          jobs.closeWorktree(job.id, { apply: false });
+        } catch (error) {
+          throw new ToolError(error.message);
+        }
+        return ok({ job: summarize(job) });
       }
     },
 
@@ -571,7 +769,7 @@ export function createTools({ jobs, board, notifier, providers, tasks, defaults,
     list: () => definitions.map(({ handler, ...definition }) => definition),
 
     /** True while a `wait`, blocking or task, will report this job itself. */
-    isWaited: (jobId) => held.has(jobId) || tasks.covers(jobId),
+    isWaited: (entry) => held.has(entry.job) || (heldEnds.has(entry.job) && TERMINAL_KINDS.has(entry.kind)) || tasks.covers(entry.job, entry.kind),
 
     async call(name, args, ctx) {
       const definition = byName.get(name);

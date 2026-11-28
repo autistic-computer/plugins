@@ -38,12 +38,15 @@ Then ask Claude to call `providers`. It reports which CLIs are installed and whe
 | tool | what it does |
 | --- | --- |
 | `providers` | Which CLIs are installed, what each access level enforces per provider, each provider's default model, effort and speed, the worker limit, this machine's CPU count, load and free memory, whether push works |
-| `limits` | The worker limit, how many are running and queued, and the machine's CPU count, load and free memory. With `max_running`, change the limit now |
+| `limits` | The worker limit, how many are running and queued, the machine's CPU count, load and free memory, and per provider the jobs and tokens this session used and the account's rate-limit windows where the provider reports them. With `max_running`, change the limit now |
 | `spawn` | Start a worker and return a `job_id` at once. Past the worker limit, the job is queued and starts when one finishes |
-| `wait` | Block until jobs finish and return each one's status and the opening lines of its answer; `full: true` returns the answers whole |
+| `wait` | Block until jobs finish and return each one's status and the opening lines of its answer; `any: true` returns on the first one to finish; `full: true` returns the answers whole |
 | `board` | Read worker messages by cursor, untruncated |
 | `status` | State, elapsed time, and last activity of each queued or running job, and a count of the settled ones; `all: true` lists those too |
-| `result` | One job's complete final answer and its session id. This is where an answer is read |
+| `result` | One job's complete final answer, its session id, and for a write job the files it changed. This is where an answer is read |
+| `amend` | Change the task of a job that has not finished. A queued job's brief gets the change; a running one is stopped and its session resumed with it, keeping its work |
+| `apply` | Apply a settled worktree job's changes to the tree it was cut from, as one patch, and remove the worktree |
+| `discard` | Remove a settled worktree job's worktree without applying anything |
 | `cancel` | Stop a worker and everything it started |
 
 `spawn` takes a `mode` that appends a reporting contract to the prompt and sets the default access:
@@ -62,6 +65,26 @@ A contract adds its own verdict words and sections. When your prompt already set
 `spawn` also takes `model`, `effort` and, for codex, `speed`: `fast` or `ultrafast`, a quicker service tier at a higher usage rate. A job view carries the three when crew chose them.
 
 Pass `resume: <session_id>` to continue a finished worker with its context. Workers see only the prompt you send, so write it like a spec: the files, the behavior, what must not change, and the gates as exact commands.
+
+### House rules
+
+Rules every brief in a repo repeats go in `.crew/brief.md`. `spawn` appends every such file it finds in `cwd` and its parents, outermost first, right after the request and before the mode's contract, and returns the paths it used as `rules`. `house_rules: false` leaves them out of one job.
+
+### Worktrees
+
+`spawn` with `worktree: true` cuts a git worktree from `cwd`'s repository as it is at that moment: commits, uncommitted changes and untracked files, not ignored files such as build output. The worker runs there (`cwd` in the job view is the worktree), so it can neither collide with another writer nor see edits made after the spawn. When it settles, `result` lists what it changed as git name-status lines and the completion line counts them. `apply` takes those changes, plus anything changed in the worktree since, into the original tree as one patch with `git apply`: all or nothing, working tree only, nothing staged or committed. On a conflict nothing is applied and the patch is saved next to the worktree. `discard` drops the worktree instead.
+
+Worktrees go under `CREW_WORKTREE_DIR`, by default the plugin's data directory. They outlive the session: what is not applied or discarded stays on disk.
+
+A write job without a worktree still reports what changed: crew snapshots the repository's tree, untracked files included, when the job starts and again when it ends, without touching the index. In a tree other agents share, that list includes their edits too.
+
+### Changing a job that is running
+
+`amend` fixes a brief after the spawn. A queued job gets the change appended to its brief. A running job is stopped and its provider session resumed with the change, so it keeps what it has read and done; codex and agy both carry a killed turn's context into the resumed one. A job that has no session yet starts over with the amended brief. The job keeps its `job_id`, and the board shows an `amended` entry.
+
+### Reading outside the working directory
+
+A read-only agy worker reads only inside `cwd`. `read_dirs` adds directories it may also read (passed as `--add-dir`), so an audit of sources elsewhere needs no copy. codex reads outside `cwd` in every sandbox already.
 
 ## The message board
 
@@ -103,15 +126,25 @@ Things to know:
 
 - **The message format is not documented.** The docs cover the socket, the token, and the auth line. The message line comes from Claude Code's own debug hint and was verified against 2.1.330 and 2.1.332. If it changes, pushes fail, `status` reports `push.failed` and `push.last_error`, and the board stays readable through `board`. Nothing else depends on it.
 - **The inbox does not acknowledge a message.** `push.written` counts completed writes, not accepted messages.
-- **Claude Code labels these messages as coming from "another Claude session"** and tells the model to treat them as a teammate's request. Worker output is not that, so every push says so in its own first lines, and the server instructions and the `delegate` skill repeat it. A finding that quotes a web page or a file still arrives inside a user-role message, though. Set `CREW_PUSH_DETAIL=headline` to push only who reported what (job, provider, kind, cursor) and have Claude read the text with `board`; that costs one tool call per batch.
+- **Claude Code labels these messages as coming from "another Claude session"** and tells the model to treat them as a teammate's request. The inbox ignores any field that would say otherwise: a `from_plugin` key or an `origin` of kind `plugin` or `observer` on the message line arrive with the same wrapper (tested on 2.1.332). So every push names the wrapper and contradicts it in its own second line, and the server instructions and the `delegate` skill repeat it. A finding that quotes a web page or a file still arrives inside a user-role message, though. Set `CREW_PUSH_DETAIL=headline` to push only who reported what (job, provider, kind, cursor) and have Claude read the text with `board`; that costs one tool call per batch, or use the channel below.
 - **Workers cannot post to the socket themselves.** The server strips `CLAUDE_CODE_MESSAGING_*` from every worker's environment. It is the only relay, and it labels what it relays.
 - Not available when Claude Code runs in bare mode. Sandboxed sessions may need `sandbox.network.allowUnixSockets`.
+
+### Pushing over a channel instead
+
+crew declares the `claude/channel` capability. A session started with crew as a channel gets each push as a `notifications/claude/channel` message, which Claude Code shows as `<channel source="crew" cursor="…" entries="…">` with no "another Claude session" wrapper and no teammate framing:
+
+```bash
+claude --dangerously-load-development-channels plugin:crew@autistic-computer
+```
+
+crew is not on Claude Code's approved channel list, so this is the development flag, and Claude Code asks you to confirm it at startup. With `CREW_PUSH` unset (`auto`), crew reads the command line of the Claude Code process that launched it and uses the channel when crew is named there, the inbox socket otherwise. `CREW_PUSH=channel` forces the channel: a session that did not enable it drops every push silently.
 
 ## How many workers run at once
 
 The limit starts at `CREW_MAX_JOBS` and `limits` changes it while the session runs, between 1 and 64. Raising it starts queued jobs at once. Lowering it holds back the jobs that have not started and leaves running workers alone.
 
-The right number depends on what the workers do, which is why `limits` and `providers` report the machine next to it: logical CPUs, one-minute load, total and free memory. Workers that build or test locally are bound by those. Workers whose heavy work runs on another machine or behind an API cost this one almost nothing, and are bound by the provider's rate limit and by how many results the orchestrator can verify as they land. The `delegate` skill tells Claude how to choose.
+The right number depends on what the workers do, which is why `limits` and `providers` report the machine next to it: logical CPUs, one-minute load, total and free memory. Workers that build or test locally are bound by those. Workers whose heavy work runs on another machine or behind an API cost this one almost nothing, and are bound by the provider's rate limit and by how many results the orchestrator can verify as they land. For the rate limit, `limits` also reports each provider's tokens this session and, for codex, how much of each of the account's rate-limit windows is used and when it resets. The `delegate` skill tells Claude how to choose.
 
 ## MCP features used
 
@@ -144,7 +177,7 @@ Codex's `workspace-write` cuts the network along with the filesystem. Any task t
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `CREW_PUSH` | on | `off` disables the inbox push |
+| `CREW_PUSH` | `auto` | `auto`: the channel when the session was started with crew as one, else the inbox socket. `socket`, `channel`, or `off` to choose |
 | `CREW_PUSH_DETAIL` | `full` | `headline` withholds worker text from pushes |
 | `CREW_PUSH_INTERVAL_MS` | `15000` | minimum time between pushes; entries in between are coalesced |
 | `CREW_MAX_JOBS` | `6` | workers allowed to run at once when the server starts, at most 64; `limits` changes it afterwards |
@@ -152,6 +185,7 @@ Codex's `workspace-write` cuts the network along with the filesystem. Any task t
 | `CREW_CODEX_EFFORT`, `CREW_AGY_EFFORT` | unset | reasoning effort a spawn gets when it names none |
 | `CREW_CODEX_SPEED` | unset | `fast` or `ultrafast`: the service tier a codex spawn gets when it names none |
 | `CREW_CODEX_BIN`, `CREW_AGY_BIN` | `codex`, `agy` | binary to run for each provider |
+| `CREW_WORKTREE_DIR` | the plugin data directory | where `worktree: true` jobs get their worktrees, as `<dir>/<repo>/<job>-<suffix>` |
 | `CREW_TRACE` | unset | file to append every JSON-RPC message to, for debugging |
 
 What neither `spawn` nor these variables set is left to each CLI's own configuration (`~/.codex/config.toml`, agy's settings). A speed the provider does not have, or a `CREW_MAX_JOBS` above 64, stops the server at startup with the reason on stderr.
@@ -163,5 +197,6 @@ A provider is one file in `plugins/crew/server/providers/` exporting an object w
 ## Limits
 
 - Jobs and the board live in the server process. They end with the Claude Code session; running workers are stopped when the server exits.
-- A `question` or `blocked` entry does not pause the worker. Answer it with a follow-up `spawn(resume: …)` once the job ends.
-- Two write-capable workers in one working tree will collide. Give each its own `cwd`.
+- A `question` or `blocked` entry does not pause the worker. Answer it with `amend` while it runs, or a follow-up `spawn(resume: …)` once it ends.
+- Two write-capable workers in one working tree will collide. Give each `worktree: true` or its own `cwd`.
+- Token counts are what each CLI reports. codex reports a session's running total, so a resumed session is counted once; agy reports each run. codex's rate limits are read from its own session log (`$CODEX_HOME/sessions`), so they reflect the account's last codex call on this machine, crew's or not, as of the time `as_of` gives. agy reports no rate limits.

@@ -4,6 +4,15 @@
 // prose never cross a shell. stdout is one JSON event per line; the final
 // answer is simply the last `agent_message` item before the process exits.
 
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const ROLLOUT_TAIL_BYTES = 512 * 1024;
+const ROLLOUT_DAYS_SCANNED = 2;
+const ROLLOUTS_SCANNED = 8;
+const MS_PER_SECOND = 1000;
+
 const SANDBOX = {
   "read-only": "read-only",
   "workspace-write": "workspace-write",
@@ -14,6 +23,114 @@ const SERVICE_TIER = {
   fast: "priority",
   ultrafast: "ultrafast"
 };
+
+function numberedEntries(dir) {
+  try {
+    return readdirSync(dir)
+      .filter((name) => /^\d+$/.test(name))
+      .sort()
+      .reverse()
+      .map((name) => path.join(dir, name));
+  } catch {
+    return [];
+  }
+}
+
+function newestRollouts(sessions) {
+  const days = [];
+  for (const year of numberedEntries(sessions)) {
+    for (const month of numberedEntries(year)) {
+      for (const day of numberedEntries(month)) {
+        days.push(day);
+        if (days.length === ROLLOUT_DAYS_SCANNED) {
+          break;
+        }
+      }
+      if (days.length === ROLLOUT_DAYS_SCANNED) {
+        break;
+      }
+    }
+    if (days.length === ROLLOUT_DAYS_SCANNED) {
+      break;
+    }
+  }
+  const files = days.flatMap((day) => {
+    try {
+      return readdirSync(day)
+        .filter((name) => name.startsWith("rollout-") && name.endsWith(".jsonl"))
+        .map((name) => path.join(day, name));
+    } catch {
+      return [];
+    }
+  });
+  return files
+    .map((file) => ({ file, mtime: statSync(file).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime)
+    .slice(0, ROLLOUTS_SCANNED)
+    .map(({ file }) => file);
+}
+
+function lastRateLimits(file) {
+  const fd = openSync(file, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - ROLLOUT_TAIL_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    readSync(fd, buffer, 0, buffer.length, start);
+    const lines = buffer.toString("utf8").split("\n");
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (!lines[index].includes('"rate_limits"')) {
+        continue;
+      }
+      try {
+        const event = JSON.parse(lines[index]);
+        const limits = event.payload?.rate_limits;
+        if (limits?.primary || limits?.secondary) {
+          return { at: event.timestamp, limits };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function rateWindow(window, at) {
+  if (!window) {
+    return null;
+  }
+  const resetsAt = Number.isFinite(window.resets_at)
+    ? window.resets_at * MS_PER_SECOND
+    : Number.isFinite(window.resets_in_seconds)
+      ? Date.parse(at) + window.resets_in_seconds * MS_PER_SECOND
+      : null;
+  return {
+    used_percent: window.used_percent,
+    window_minutes: window.window_minutes,
+    resets_at: resetsAt === null || Number.isNaN(resetsAt) ? null : new Date(resetsAt).toISOString()
+  };
+}
+
+export function readRateLimits(env = process.env) {
+  const sessions = path.join(env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
+  for (const file of newestRollouts(sessions)) {
+    const found = lastRateLimits(file);
+    if (found) {
+      return {
+        source: "Codex's own session log",
+        as_of: found.at ?? null,
+        plan: found.limits.plan_type ?? null,
+        primary: rateWindow(found.limits.primary, found.at),
+        secondary: rateWindow(found.limits.secondary, found.at),
+        limit_reached: found.limits.rate_limit_reached_type ?? null
+      };
+    }
+  }
+  return null;
+}
 
 function summarizeCommand(command) {
   // Codex wraps every command as `<shell> -lc '<command>'`; show the inside.
@@ -30,6 +147,8 @@ export const codex = {
   shell: process.platform === "win32",
   versionArgs: ["--version"],
   speeds: Object.keys(SERVICE_TIER),
+  usageKind: "cumulative",
+  readDirsNote: "codex reads outside the working directory already, so read_dirs changes nothing for it.",
   access: {
     "read-only": "OS sandbox: can read the repo and run inspection commands, cannot write.",
     "workspace-write": "OS sandbox: can write inside the working directory. No network unless network=true.",
@@ -38,6 +157,14 @@ export const codex = {
 
   bin(env = process.env) {
     return env.CREW_CODEX_BIN || "codex";
+  },
+
+  rateLimits(env = process.env) {
+    try {
+      return readRateLimits(env);
+    } catch {
+      return null;
+    }
   },
 
   promptNote() {

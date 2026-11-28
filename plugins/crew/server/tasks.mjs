@@ -6,7 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 
-import { clip } from "./board.mjs";
+import { clip, TERMINAL_KINDS } from "./board.mjs";
 import { isTerminal } from "./jobs.mjs";
 import { ERR, RpcError } from "./rpc.mjs";
 
@@ -39,7 +39,8 @@ export class Tasks {
   create(jobIds, view = {}) {
     this.#prune();
     const now = this.#now();
-    const task = { id: randomUUID(), jobIds, view, createdAt: now, polledAt: now, cancelledAt: null };
+    const watched = jobIds.filter((id) => !isTerminal(this.#jobs.get(id)));
+    const task = { id: randomUUID(), jobIds, watched, view, createdAt: now, polledAt: now, cancelledAt: null };
     // Stored before the result is returned: `tasks/get` must resolve at once.
     this.#tasks.set(task.id, task);
     return { resultType: "task", ...this.#view(task) };
@@ -56,10 +57,11 @@ export class Tasks {
    * will report it and a push would only repeat that. A client that stops
    * polling without cancelling gets its pushes back after `STALE_POLL_MS`.
    */
-  covers(jobId) {
+  covers(jobId, kind = null) {
     const now = this.#now();
     for (const task of this.#tasks.values()) {
-      if (!task.cancelledAt && now - task.polledAt < STALE_POLL_MS && task.jobIds.includes(jobId)) {
+      const reports = !task.view.any || TERMINAL_KINDS.has(kind);
+      if (reports && !task.cancelledAt && now - task.polledAt < STALE_POLL_MS && task.jobIds.includes(jobId) && !task.deliveredAt) {
         return true;
       }
     }
@@ -95,6 +97,9 @@ export class Tasks {
   }
 
   #settled(task) {
+    if (task.view.any && task.watched.length) {
+      return task.watched.some((id) => isTerminal(this.#jobs.get(id)));
+    }
     return task.jobIds.every((id) => isTerminal(this.#jobs.get(id)));
   }
 
@@ -125,6 +130,7 @@ export class Tasks {
       return { ...base, status: "cancelled", statusMessage: "Cancelled; the workers were stopped." };
     }
     if (this.#settled(task)) {
+      task.deliveredAt ??= this.#now();
       const statuses = task.jobIds.map((id) => `${id} ${this.#jobs.get(id).status}`).join(", ");
       return { ...base, status: "completed", statusMessage: statuses, result: this.#render(task.jobIds, task.view) };
     }
