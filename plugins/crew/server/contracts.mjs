@@ -86,7 +86,7 @@ export const MODES = {
 
 export const ACCESS_LEVELS = ["read-only", "workspace-write", "full"];
 
-export const SPEEDS = ["fast", "ultrafast"];
+export const SPEEDS = ["default", "fast", "ultrafast"];
 
 export function amendmentNote(text) {
   return ["[amendment]", "The orchestrator changed the task after writing it. Where this conflicts with the request above, this wins:", "", String(text).trim()].join("\n");

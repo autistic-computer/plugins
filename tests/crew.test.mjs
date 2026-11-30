@@ -671,7 +671,7 @@ test("a spawn that names no model, effort or speed gets the ones the environment
   const server = startServer({ ...bins.env, FAKE_DUMP: dump, CREW_CODEX_MODEL: "gpt-x", CREW_CODEX_EFFORT: "xhigh", CREW_CODEX_SPEED: "fast" });
   const listed = (await server.call("providers", {})).structuredContent.providers;
   assert.deepEqual(listed.find((provider) => provider.name === "codex").defaults, { model: "gpt-x", effort: "xhigh", speed: "fast" });
-  assert.deepEqual(listed.find((provider) => provider.name === "codex").speeds, ["fast", "ultrafast"]);
+  assert.deepEqual(listed.find((provider) => provider.name === "codex").speeds, ["default", "fast", "ultrafast"]);
   assert.deepEqual(listed.find((provider) => provider.name === "agy").defaults, {});
 
   const plain = (await server.call("spawn", { provider: "codex", prompt: "look" })).structuredContent.job;
@@ -683,6 +683,11 @@ test("a spawn that names no model, effort or speed gets the ones the environment
   await server.call("wait", { job_ids: [named.job_id] });
   assert.deepEqual(lastDump(dump).args.slice(0, 7), ["exec", "-m", "gpt-y", "-c", "model_reasoning_effort=low", "-c", "service_tier=ultrafast"]);
 
+  const standard = (await server.call("spawn", { provider: "codex", prompt: "look", speed: "default" })).structuredContent.job;
+  assert.equal(standard.speed, "default");
+  await server.call("wait", { job_ids: [standard.job_id] });
+  assert.deepEqual(lastDump(dump).args.slice(0, 7), ["exec", "-m", "gpt-x", "-c", "model_reasoning_effort=xhigh", "-c", "web_search=live"]);
+
   const refused = await server.call("spawn", { provider: "agy", prompt: "look", speed: "fast" });
   assert.equal(refused.isError, true);
   assert.equal(refused.content[0].text, "`speed` is not available for agy.");
@@ -692,7 +697,7 @@ test("a spawn that names no model, effort or speed gets the ones the environment
 test("a speed the provider does not have stops the server at startup with the reason", () => {
   const started = spawnSync(process.execPath, [SERVER], { env: cleanEnv({ CREW_CODEX_SPEED: "warp" }), input: "", encoding: "utf8" });
   assert.equal(started.status, 2);
-  assert.equal(started.stderr, '[crew] CREW_CODEX_SPEED must be one of fast, ultrafast, got "warp"\n');
+  assert.equal(started.stderr, '[crew] CREW_CODEX_SPEED must be one of default, fast, ultrafast, got "warp"\n');
   const capped = spawnSync(process.execPath, [SERVER], { env: cleanEnv({ CREW_MAX_JOBS: "65" }), input: "", encoding: "utf8" });
   assert.equal(capped.status, 2);
   assert.equal(capped.stderr, "[crew] CREW_MAX_JOBS must be at most 64, got 65\n");

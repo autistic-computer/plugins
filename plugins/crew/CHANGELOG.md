@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- `speed` takes `default` for codex: the job runs on the CLI's own service tier
+  even when `CREW_CODEX_SPEED` set a faster one. The environment is read once
+  when the server starts, so this is the only way back to the default tier
+  without restarting crew.
+
 ## 0.4.0
 
 - `wait` takes `any: true` and returns as soon as the first listed job that is

@@ -146,7 +146,7 @@ export const codex = {
   // because only flags are on the command line; the prompt is on stdin.
   shell: process.platform === "win32",
   versionArgs: ["--version"],
-  speeds: Object.keys(SERVICE_TIER),
+  speeds: ["default", ...Object.keys(SERVICE_TIER)],
   usageKind: "cumulative",
   readDirsNote: "codex reads outside the working directory already, so read_dirs changes nothing for it.",
   access: {
@@ -180,7 +180,7 @@ export const codex = {
     if (effort) {
       shared.push("-c", `model_reasoning_effort=${effort}`);
     }
-    if (speed) {
+    if (SERVICE_TIER[speed]) {
       shared.push("-c", `service_tier=${SERVICE_TIER[speed]}`);
     }
     // Omitting `web_search` leaves Codex's own default active, so turning it

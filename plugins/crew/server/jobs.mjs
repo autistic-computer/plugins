@@ -196,7 +196,7 @@ export class Jobs extends EventEmitter {
    * @param {object} spec
    * @param {string} spec.provider  @param {string} spec.prompt  @param {string} spec.mode
    * @param {string} spec.access  @param {string} spec.cwd  @param {"all"|"tagged"|"off"} spec.push
-   * @param {string} [spec.model]  @param {string} [spec.effort]  @param {"fast"|"ultrafast"} [spec.speed]
+   * @param {string} [spec.model]  @param {string} [spec.effort]  @param {"default"|"fast"|"ultrafast"} [spec.speed]
    * @param {boolean} [spec.network]
    * @param {boolean} [spec.webSearch]  @param {string} [spec.resume]  @param {string} [spec.label]
    * @param {boolean} [spec.worktree]  @param {string[]} [spec.readDirs]  @param {{path: string, text: string}[]} [spec.rules]

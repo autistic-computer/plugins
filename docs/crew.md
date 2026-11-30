@@ -62,7 +62,7 @@ The contracts make a worker's report auditable. They do not make it true: re-run
 
 A contract adds its own verdict words and sections. When your prompt already sets the output format (a PR-review template, a PASS/FAIL line), use `ask`. The `review` and `research` contracts also tell the worker that the prompt's format wins, but `ask` is the way to get exactly the format you wrote.
 
-`spawn` also takes `model`, `effort` and, for codex, `speed`: `fast` or `ultrafast`, a quicker service tier at a higher usage rate. A job view carries the three when crew chose them.
+`spawn` also takes `model`, `effort` and, for codex, `speed`: `fast` or `ultrafast`, a quicker service tier at a higher usage rate, or `default`, the CLI's own tier even when `CREW_CODEX_SPEED` set a faster one. A job view carries the three when crew chose them.
 
 Pass `resume: <session_id>` to continue a finished worker with its context. Workers see only the prompt you send, so write it like a spec: the files, the behavior, what must not change, and the gates as exact commands.
 
@@ -183,7 +183,7 @@ Codex's `workspace-write` cuts the network along with the filesystem. Any task t
 | `CREW_MAX_JOBS` | `6` | workers allowed to run at once when the server starts, at most 64; `limits` changes it afterwards |
 | `CREW_CODEX_MODEL`, `CREW_AGY_MODEL` | unset | model a spawn gets when it names none |
 | `CREW_CODEX_EFFORT`, `CREW_AGY_EFFORT` | unset | reasoning effort a spawn gets when it names none |
-| `CREW_CODEX_SPEED` | unset | `fast` or `ultrafast`: the service tier a codex spawn gets when it names none |
+| `CREW_CODEX_SPEED` | unset | `default`, `fast` or `ultrafast`: the service tier a codex spawn gets when it names none |
 | `CREW_CODEX_BIN`, `CREW_AGY_BIN` | `codex`, `agy` | binary to run for each provider |
 | `CREW_WORKTREE_DIR` | the plugin data directory | where `worktree: true` jobs get their worktrees, as `<dir>/<repo>/<job>-<suffix>` |
 | `CREW_TRACE` | unset | file to append every JSON-RPC message to, for debugging |
