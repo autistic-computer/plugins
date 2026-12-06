@@ -25,9 +25,14 @@ spelling and adds what only exists in Rust. The repo's AGENTS.md outranks both.
   `impl Into<String>`, returns `Vec`, and uses `anyhow`. A library, meaning a
   crate with users outside its repo, also follows
   [references/api.md](references/api.md).
-- No comments and no doc comments (AGENTS.md). Two forms stay because clippy
-  reads them: `// SAFETY:` above an `unsafe` block or impl, and `/// # Safety`
-  on a `pub unsafe fn`.
+- No comments, with one exception (AGENTS.md): a file may open with a `//!`
+  doc for the person reading it. On a crate root (`lib.rs`, `main.rs`) it says
+  what the crate is, where it sits in the program, its main types and the
+  order a caller uses them in. On a module it says only what the crate's doc
+  does not. Name items as links (``[`Node::settle`]``), so the doc build fails
+  when one is renamed. No `///` on items and no `//` lines.
+- Two more forms stay because clippy reads them: `// SAFETY:` above an
+  `unsafe` block or impl, and `/// # Safety` on a `pub unsafe fn`.
 
 ## Gate
 
@@ -37,6 +42,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
 
+- A workspace with `//!` docs also runs
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`.
 - When reviewing, `cargo fmt --check`: a review rewrites nothing.
 - Lints live in `[lints]` or `[workspace.lints]` in `Cargo.toml`. A new crate
   takes the house table, and a core crate adds the core block; both are in
