@@ -37,7 +37,7 @@ Claude Code plugins for autistic.computer, served as one plugin marketplace: cre
 | --- | --- | --- |
 | `crew` | an MCP server that runs Codex and Gemini as workers, and the `delegate`, `review`, `research` and `handoff` skills | [docs/crew.md](docs/crew.md) |
 | `okf` | the `okf` skill and its CLI for knowledge bundles | [docs/okf.md](docs/okf.md) |
-| `craft` | the `craft` skill for code in any language and the `rust` skill built on it | [craft](plugins/craft/skills/craft/SKILL.md), [rust](plugins/craft/skills/rust/SKILL.md) |
+| `craft` | the `craft` skill for code in any language, the `rust` skill built on it, and the `rust-library-docs` skill for documenting a published crate | [craft](plugins/craft/skills/craft/SKILL.md), [rust](plugins/craft/skills/rust/SKILL.md), [rust-library-docs](plugins/craft/skills/rust-library-docs/SKILL.md) |
 | `narrow` | the `narrow` skill, a conversation that goes wide on an idea and narrows it in at most three rounds | [narrow](plugins/narrow/skills/narrow/SKILL.md) |
 
 ## <samp>develop</samp>

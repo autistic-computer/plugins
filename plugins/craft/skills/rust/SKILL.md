@@ -27,7 +27,9 @@ spelling and adds what only exists in Rust. The repo's AGENTS.md outranks both.
   [references/api.md](references/api.md).
 - No comments and no doc comments (AGENTS.md). Two forms stay because clippy
   reads them: `// SAFETY:` above an `unsafe` block or impl, and `/// # Safety`
-  on a `pub unsafe fn`.
+  on a `pub unsafe fn`. A library is the exception: it carries `//!` and `///`
+  docs, written the way the `rust-library-docs` skill
+  ([../rust-library-docs/SKILL.md](../rust-library-docs/SKILL.md)) says.
 - What a person needs to make sense of a crate goes in a `README.md` beside
   its `Cargo.toml` (AGENTS.md): a few lines on what it is for, what the user
   would notice of it, and what goes in and out, with no type names or paths.
