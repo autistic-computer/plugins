@@ -1,0 +1,4 @@
+interface:
+  display_name: "Lean 4"
+  short_description: "Write, prove and debug Lean 4 code"
+  default_prompt: "Use $lean4-code to diagnose and solve this Lean 4 task."

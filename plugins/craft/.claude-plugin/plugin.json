@@ -1,7 +1,7 @@
 {
   "name": "craft",
-  "version": "0.2.0",
-  "description": "House engineering rules for writing, refactoring and reviewing code: craft for any language, rust for Rust on top of it, and rust-library-docs for documenting a published crate.",
+  "version": "0.3.0",
+  "description": "House engineering rules for writing, refactoring and reviewing code: craft for any language, rust for Rust on top of it, rust-library-docs for documenting a published crate, and lean4-code for writing and proving Lean 4 code.",
   "author": {
     "name": "demfabris"
   },
