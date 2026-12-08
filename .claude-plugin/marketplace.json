@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "autistic.computer plugins for Claude Code: crew runs Codex and Gemini as background workers, okf keeps Open Knowledge Format knowledge bundles, craft holds the house rules for code and for Rust, narrow turns a half-formed idea into a settled one.",
-    "version": "0.3.0"
+    "version": "0.4.0"
   },
   "plugins": [
     {
